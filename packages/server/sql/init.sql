@@ -21,5 +21,8 @@ CREATE TABLE IF NOT EXISTS pages (
   draft_content JSON NOT NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (id)
+  user_id INT UNSIGNED NOT NULL,
+  PRIMARY KEY (id),
+  KEY idx_pages_user_id_id (user_id, id),
+  CONSTRAINT fk_pages_user FOREIGN KEY (user_id) REFERENCES users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -29,35 +29,43 @@ before(async () => {
       if (userDatabaseFails) {
         throw Object.assign(new Error('test failure'), { code: 'TEST_DB_FAILURE' })
       }
-      return [params[0] === 1 ? [{ id: 1, username: 'tester', role: 'editor' }] : []]
+      const id = params[0]
+      if (id !== 1 && id !== 2) return [[]]
+      return [[{ id, username: id === 1 ? 'tester' : 'other', role: 'editor' }]]
     }
 
     pageQueries += 1
     if (sql.startsWith('INSERT INTO pages')) {
-      const document = JSON.parse(params[1])
-      pages.set(8, document)
-      return [{ insertId: 8 }]
+      assert.match(sql, /\(name, draft_content, user_id\)/)
+      const insertId = Math.max(...pages.keys(), 0) + 1
+      pages.set(insertId, { userId: params[2], document: JSON.parse(params[1]) })
+      return [{ insertId }]
     }
+    assert.match(sql, /WHERE id = \? AND user_id = \?/)
+    const [id, userId] = params.slice(-2)
+    const page = pages.get(id)
+    const owned = page && page.userId === userId
     if (sql.startsWith('SELECT id, draft_content')) {
-      const document = pages.get(params[0])
-      return [document ? [{ id: params[0], draft_content: document }] : []]
+      return [owned ? [{ id, draft_content: page.document }] : []]
     }
+    if (!owned) return [{ affectedRows: 0 }]
     if (sql.startsWith('UPDATE pages')) {
-      const id = params[2]
-      if (!pages.has(id)) return [{ affectedRows: 0 }]
-      pages.set(id, JSON.parse(params[1]))
+      page.document = JSON.parse(params[1])
       return [{ affectedRows: 1 }]
     }
     if (sql.startsWith('DELETE FROM pages')) {
-      return [{ affectedRows: pages.delete(params[0]) ? 1 : 0 }]
+      return [{ affectedRows: pages.delete(id) ? 1 : 0 }]
     }
     throw new Error('Unexpected SQL in test')
   }
 
-  pool.query = async (sql) => {
+  pool.query = async (sql, [userId, size, offset]) => {
     pageQueries += 1
-    if (sql.includes('COUNT(*)')) return [[{ total: pages.size, pageCount: pages.size }]]
-    return [[...pages.entries()].map(([id, document]) => ({
+    assert.match(sql, /WHERE user_id = \?/)
+    const owned = [...pages.entries()].filter(([, page]) => page.userId === userId)
+    if (sql.includes('COUNT(*)')) return [[{ total: owned.length, pageCount: owned.length }]]
+    owned.sort(([a], [b]) => b - a)
+    return [owned.slice(offset, offset + size).map(([id, { document }]) => ({
       id,
       name: document.pageName,
       createdAt: '2026-01-01T00:00:00Z',
@@ -74,7 +82,7 @@ before(async () => {
 beforeEach(() => {
   pageQueries = 0
   userDatabaseFails = false
-  pages = new Map([[7, structuredClone(record)]])
+  pages = new Map([[7, { userId: 1, document: structuredClone(record) }]])
 })
 
 after(async () => {
@@ -90,6 +98,7 @@ after(async () => {
 })
 
 const validToken = jwt.sign({ id: 1, role: 'admin' }, secret, { expiresIn: '1h' })
+const otherToken = jwt.sign({ id: 2 }, secret, { expiresIn: '1h' })
 const expiredToken = jwt.sign({ id: 1 }, secret, { expiresIn: -1 })
 const signature = validToken.split('.')[2]
 const tamperedToken = `${validToken.slice(0, validToken.lastIndexOf('.') + 1)}${signature[0] === 'A' ? 'B' : 'A'}${signature.slice(1)}`
@@ -151,7 +160,7 @@ test('valid JWT allows page create, list, detail, update and delete', async () =
   const updated = { ...record, pageName: '更新后的测试页' }
   reply = await request('PUT', '/api/pages/8', validToken, updated)
   assert.equal(reply.response.status, 200)
-  assert.equal(pages.get(8).pageName, updated.pageName)
+  assert.equal(pages.get(8).document.pageName, updated.pageName)
 
   reply = await request('DELETE', '/api/pages/8', validToken)
   assert.equal(reply.response.status, 200)
@@ -159,6 +168,39 @@ test('valid JWT allows page create, list, detail, update and delete', async () =
 
   reply = await request('GET', '/api/pages/8', validToken)
   assert.equal(reply.response.status, 404)
+})
+
+test('page creation, pagination and counts use only the authenticated user', async () => {
+  const created = await request('POST', '/api/pages?user_id=1', otherToken, {
+    ...record, pageName: '第二个用户的页面', user_id: 1,
+  })
+  assert.equal(created.response.status, 201)
+  assert.equal(pages.get(8).userId, 2)
+  assert.equal((await request('POST', '/api/pages', validToken, record)).response.status, 201)
+
+  for (const [token, page, ids, total] of [
+    [validToken, 1, [9], 2],
+    [validToken, 2, [7], 2],
+    [otherToken, 1, [8], 1],
+    [otherToken, 2, [], 1],
+  ]) {
+    const { response, result } = await request('GET', `/api/pages?page=${page}&size=1&user_id=1`, token)
+    assert.equal(response.status, 200)
+    assert.deepEqual(result.data.list.map(item => item.id), ids)
+    assert.equal(result.data.total, total)
+  }
+  const health = await request('GET', '/api/health/db', otherToken)
+  assert.equal(health.result.data.pageCount, 1)
+})
+
+test('another user cannot read, update or delete a page', async () => {
+  const updated = { ...record, pageName: '不应保存' }
+  for (const method of ['GET', 'PUT', 'DELETE']) {
+    const reply = await request(method, '/api/pages/7', otherToken, method === 'PUT' ? updated : undefined)
+    assert.equal(reply.response.status, 404, method)
+  }
+  const owner = await request('GET', '/api/pages/7', validToken)
+  assert.deepEqual(owner.result.data.document, record)
 })
 
 test('user identity and role come from the database, not JWT role claims', async () => {
@@ -169,7 +211,7 @@ test('user identity and role come from the database, not JWT role claims', async
 
 test('deleted users and malformed or unsupported JWT payloads are rejected', async () => {
   const tokens = [
-    jwt.sign({ id: 2 }, secret, { expiresIn: '1h' }),
+    jwt.sign({ id: 3 }, secret, { expiresIn: '1h' }),
     jwt.sign({ id: '1' }, secret, { expiresIn: '1h' }),
     jwt.sign({ id: 1 }, secret),
     jwt.sign({ id: 1 }, secret, { algorithm: 'HS384', expiresIn: '1h' }),

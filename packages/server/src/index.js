@@ -77,7 +77,8 @@ app.post('/api/pages/receive', (req, res) => {
 app.get('/api/health/db', requireAuth, async (req, res) => {
   try {
     const [rows] = await pool.query(
-      'SELECT COUNT(*) AS pageCount FROM pages',
+      'SELECT COUNT(*) AS pageCount FROM pages WHERE user_id = ?',
+      [req.user.id],
     )
 
     console.log('数据库查询结果：', rows)
@@ -114,10 +115,11 @@ app.post('/api/pages', async (req, res) => {
   // 第二部分：把通过校验的文档写入数据库。
   try {
     const [result] = await pool.execute(
-      'INSERT INTO pages (name, draft_content) VALUES (?, ?)',
+      'INSERT INTO pages (name, draft_content, user_id) VALUES (?, ?, ?)',
       [
         record.pageName,
         JSON.stringify(record),
+        req.user.id,
       ],
     )
 
@@ -187,14 +189,16 @@ app.get('/api/pages', async (req, res) => {
          created_at AS createdAt,
          updated_at AS updatedAt
        FROM pages
+       WHERE user_id = ?
        ORDER BY id DESC
        LIMIT ? OFFSET ?`,
-      [size, offset],
+      [req.user.id, size, offset],
     )
 
-    // 查询全部页面的数量。
+    // 只统计当前用户的页面，与列表的筛选条件保持一致。
     const [countRows] = await pool.query(
-      'SELECT COUNT(*) AS total FROM pages',
+      'SELECT COUNT(*) AS total FROM pages WHERE user_id = ?',
+      [req.user.id],
     )
 
     return res.json({
@@ -228,8 +232,8 @@ app.get('/api/pages/:id', async (req, res) => {
 
   try {
     const [rows] = await pool.execute(
-      'SELECT id, draft_content FROM pages WHERE id = ? LIMIT 1',
-      [id],
+      'SELECT id, draft_content FROM pages WHERE id = ? AND user_id = ? LIMIT 1',
+      [id, req.user.id],
     )
 
     const page = rows[0]
@@ -285,11 +289,12 @@ app.put('/api/pages/:id', async (req, res) => {
   // 第三部分：更新数据库记录。
   try {
     const [result] = await pool.execute(
-      'UPDATE pages SET name = ?, draft_content = ? WHERE id = ?',
+      'UPDATE pages SET name = ?, draft_content = ? WHERE id = ? AND user_id = ?',
       [
         record.pageName,
         JSON.stringify(record),
         id,
+        req.user.id,
       ],
     )
 
@@ -331,8 +336,8 @@ app.delete('/api/pages/:id', async (req, res) => {
 
   try {
     const [result] = await pool.execute(
-      'DELETE FROM pages WHERE id = ? LIMIT 1',
-      [id],
+      'DELETE FROM pages WHERE id = ? AND user_id = ? LIMIT 1',
+      [id, req.user.id],
     )
 
     if (result.affectedRows === 0) {
